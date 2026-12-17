@@ -34,6 +34,94 @@ die()  { echo -e "\033[1;31mERROR: $*\033[0m" >&2; exit 1; }
 
 server_ip() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'; }
 rand() { local s; s="$(openssl rand -base64 48 | tr -d '/+=\n')"; echo "${s:0:${1:-20}}"; }
+LOG=/var/log/meshcentral-install.log
+# ------------------------------------------------------------------ progress (shows the person it is working)
+# Every long step runs in the background with its output in ${LOG}; the screen shows a progress bar (apt) or a
+# spinner with the elapsed time and the step's latest line. A failed step prints the end of the log and stops.
+echo "==== $(date -u +"%F %T UTC")" >> "${LOG}"; chmod 600 "${LOG}"
+TTY_OUT=0; [ -t 2 ] && TTY_OUT=1
+COLS="$(tput cols 2>/dev/null || echo 80)"; [ "${COLS}" -ge 40 ] 2>/dev/null || COLS=80
+_line() { printf '\r\033[K%s' "${1:0:$((COLS - 1))}" >&2; }
+_bar() {   # _bar <percent> <text>
+  local p="$1" w=24 f; [ "${p}" -gt 100 ] && p=100; f=$((p * w / 100))
+  _line "  [$(printf '%*s' "${f}" '' | tr ' ' '#')$(printf '%*s' $((w - f)) '' | tr ' ' '.')] $(printf '%3d' "${p}")%  $2"
+}
+_fail() {  # _fail <label> <exit code>
+  echo >&2; echo -e "\033[1;31m  x ${1} failed (exit ${2}). Last lines of ${LOG}:\033[0m" >&2
+  tail -n 25 "${LOG}" | sed 's/^/    /' >&2
+  die "${1} failed. Full log: ${LOG}"
+}
+_done() { [ ${TTY_OUT} = 1 ] && _line ""; [ ${TTY_OUT} = 1 ] && printf '\r' >&2; echo -e "  \033[1;32mok\033[0m ${1} ($(( SECONDS - $2 ))s)" >&2; }
+_watch() { # _watch <pid> <label> <start>: spinner + elapsed + the newest log line, until <pid> ends
+  local pid="$1" label="$2" t0="$3" i=0 s='|/-\' last=0 tail_line
+  trap 'kill "${pid}" 2>/dev/null; echo >&2; die "Stopped."' INT TERM
+  [ ${TTY_OUT} = 1 ] || echo "  ... ${label}" >&2
+  while kill -0 "${pid}" 2>/dev/null; do
+    if [ ${TTY_OUT} = 1 ]; then
+      tail_line="$(tail -n 1 "${LOG}" 2>/dev/null | tr -d '\r' | tr -s '[:space:]' ' ')"
+      _line "  ${s:i++%4:1} ${label}  ($(( SECONDS - t0 ))s)  ${tail_line}"
+      sleep 0.25
+    else
+      sleep 1; if [ $(( SECONDS - last )) -ge 30 ]; then last=${SECONDS}; echo "  ... still working: ${label} ($(( SECONDS - t0 ))s)" >&2; fi
+    fi
+  done
+  trap - INT TERM
+}
+step() {   # step "<label>" command [args...]   (a shell function works too)
+  local label="$1" t0=${SECONDS} pid rc=0; shift
+  echo "---- ${label}: $*" >> "${LOG}"
+  "$@" < /dev/null >> "${LOG}" 2>&1 &
+  pid=$!
+  _watch "${pid}" "${label}" "${t0}"
+  wait "${pid}" || rc=$?
+  [ ${rc} = 0 ] || _fail "${label}" "${rc}"
+  _done "${label}" "${t0}"
+}
+apt_step() { # apt_step "<label>" <apt-get arguments>: a real progress bar, downloads then installs
+  local label="$1" t0=${SECONDS} pid rc=0 fifo kind pkg pct msg last=-1; shift
+  fifo="$(mktemp -u)"; mkfifo -m 600 "${fifo}"
+  echo "---- ${label}: apt-get $*" >> "${LOG}"
+  DEBIAN_FRONTEND=noninteractive apt-get -y -q -o APT::Status-Fd=3 "$@" < /dev/null 3> "${fifo}" >> "${LOG}" 2>&1 &
+  pid=$!
+  trap 'kill "${pid}" 2>/dev/null; rm -f "${fifo}"; echo >&2; die "Stopped."' INT TERM
+  [ ${TTY_OUT} = 1 ] && _bar 0 "${label}"
+  while IFS=: read -r kind pkg pct msg; do
+    pct="${pct%%.*}"; [[ "${pct}" =~ ^[0-9]+$ ]] || continue
+    case "${kind}" in
+      dlstatus) [ ${TTY_OUT} = 1 ] && _bar "${pct}" "Downloading  ${msg}" ;;
+      pmstatus) [ ${TTY_OUT} = 1 ] && _bar "${pct}" "Installing   ${pkg}" ;;
+      *) continue ;;
+    esac
+    if [ ${TTY_OUT} = 0 ] && [ $(( pct / 25 )) != "${last}" ]; then last=$(( pct / 25 )); echo "  ... ${label}: ${kind%status} ${pct}%" >&2; fi
+  done < "${fifo}"
+  wait "${pid}" || rc=$?
+  trap - INT TERM; rm -f "${fifo}"
+  [ ${rc} = 0 ] || _fail "${label}" "${rc}"
+  _done "${label}" "${t0}"
+}
+fetch() {  # fetch "<label>" <url> <file>: a download with a progress bar
+  local label="$1" url="$2" out="$3"
+  if [ ${TTY_OUT} = 1 ]; then
+    echo "  ${label}" >&2
+    curl -fL --progress-bar --retry 3 -o "${out}" "${url}" || die "Could not download ${url}"
+  else
+    curl -fsSL --retry 3 -o "${out}" "${url}" || die "Could not download ${url}"
+  fi
+}
+wait_until() { # wait_until "<label>" <seconds> command...: retry every 3s up to <seconds>, showing the wait; 0 = ready
+  local label="$1" limit="$2" t0=${SECONDS} i=0 s='|/-\' last=0; shift 2
+  [ ${TTY_OUT} = 1 ] || echo "  ... ${label}" >&2
+  while [ $(( SECONDS - t0 )) -lt "${limit}" ]; do
+    if "$@" >/dev/null 2>&1; then [ ${TTY_OUT} = 1 ] && _line "" && printf '\r' >&2; return 0; fi
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if [ ${TTY_OUT} = 1 ]; then _line "  ${s:i++%4:1} ${label}  ($(( SECONDS - t0 ))s)"
+      elif [ $(( SECONDS - last )) -ge 30 ]; then last=${SECONDS}; echo "  ... still waiting: ${label} ($(( SECONDS - t0 ))s)" >&2; fi
+      sleep 0.25
+    done
+  done
+  [ ${TTY_OUT} = 1 ] && _line "" && printf '\r' >&2
+  return 1
+}
 
 if [ -f "${CRED_FILE}" ] && systemctl is-active --quiet meshcentral 2>/dev/null; then
   log "MeshCentral is already installed on this server"
@@ -58,19 +146,21 @@ ORIGINS="$( { echo "${MESH_NAME}"; hostname; hostname -f 2>/dev/null; hostname -
 
 export DEBIAN_FRONTEND=noninteractive
 log "Installing packages (PostgreSQL, nginx, Node.js)"
-apt-get update -q
-apt-get install -y -q curl ca-certificates gnupg openssl postgresql nginx >/dev/null
+step "Updating the package lists" apt-get update -q
+apt_step "PostgreSQL, nginx" install curl ca-certificates gnupg openssl postgresql nginx
 node_ok() { command -v node >/dev/null && [ "$(printf '%s\n' "${NODE_MIN}" "$(node -v | tr -d v)" | sort -V | head -1)" = "${NODE_MIN}" ]; }
 if ! node_ok; then
-  apt-get install -y -q nodejs npm >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q nodejs npm >> "${LOG}" 2>&1 &
+  _watch $! "Node.js from Ubuntu" "${SECONDS}"; wait $! || true
 fi
 if ! node_ok; then
   echo "Ubuntu's Node.js is older than ${NODE_MIN}: adding the NodeSource Node.js 22 repository"
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
-  apt-get install -y -q nodejs >/dev/null
+  nodesource() { curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; }
+  step "Adding the NodeSource repository" nodesource
+  apt_step "Node.js 22" install nodejs
 fi
 node_ok || die "Node.js ${NODE_MIN} or newer is needed; found $(node -v 2>/dev/null || echo none)."
-command -v npm >/dev/null || apt-get install -y -q npm >/dev/null
+command -v npm >/dev/null || apt_step "npm" install npm
 echo "Node.js $(node -v), npm $(npm -v)"
 
 log "Creating the PostgreSQL database"
@@ -93,7 +183,7 @@ id "${MESH_USER}" >/dev/null 2>&1 || useradd --system --home-dir "${MESH_DIR}" -
 install -d -o "${MESH_USER}" -g "${MESH_USER}" -m 750 "${MESH_DIR}" "${MESH_DIR}/meshcentral-data"
 cd "${MESH_DIR}"
 # npm runs as the meshcentral user, never as root (MeshCentral's own advice). pg is what MeshCentral loads for PostgreSQL.
-sudo -u "${MESH_USER}" -H npm install --no-audit --no-fund --loglevel=error meshcentral pg@8.16.3 >/dev/null
+step "Downloading MeshCentral (npm)" sudo -u "${MESH_USER}" -H npm install --no-audit --no-fund --loglevel=http meshcentral pg@8.16.3
 MESH_VER="$(node -p "require('${MESH_DIR}/node_modules/meshcentral/package.json').version")"
 echo "MeshCentral ${MESH_VER}"
 
@@ -198,23 +288,17 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl start meshcentral
-for _ in $(seq 1 90); do
-  ss -ltnH "sport = :${MESH_PORT}" | grep -q . && break
-  sleep 2
-done
+mesh_listening() { ss -ltnH "sport = :${MESH_PORT}" | grep -q .; }
+wait_until "First start: creating the tables and downloading the agents" 180 mesh_listening || true
 ss -ltnH "sport = :${MESH_PORT}" | grep -q . || { journalctl -u meshcentral -n 30 --no-pager; die "MeshCentral did not start."; }
 systemctl stop meshcentral
 mesh "--createaccount ${MESH_ADMIN} --pass '${ADMIN_PASS}' --email ${MESH_ADMIN}@localhost" | tail -2
 mesh "--adminaccount ${MESH_ADMIN}" | tail -2
 systemctl enable --now meshcentral >/dev/null 2>&1
 
-code=000
-for _ in $(seq 1 60); do
-  code=$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 https://127.0.0.1/ || true)
-  [ "${code}" = 200 ] && break
-  sleep 3
-done
-[ "${code}" = 200 ] && echo "nginx -> MeshCentral: OK" || warn "MeshCentral did not answer through nginx yet (HTTP ${code}). Check: systemctl status meshcentral nginx"
+web_up() { [ "$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 https://127.0.0.1/ || true)" = 200 ]; }
+if wait_until "Waiting for the web page" 180 web_up; then echo "nginx -> MeshCentral: OK"
+else warn "MeshCentral did not answer through nginx yet. Check: systemctl status meshcentral nginx"; fi
 
 umask 077
 cat > "${CRED_FILE}" <<CRED
