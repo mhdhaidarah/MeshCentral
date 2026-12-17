@@ -83,12 +83,14 @@ Replace `192.168.1.20` with your server's IP or DNS name, and the database passw
     "": {
       "title": "MeshCentral",
       "newAccounts": false,
+      "allowedOrigin": ["192.168.1.20"],
       "certUrl": "https://127.0.0.1:443/"
     }
   }
 }
 ```
 `newAccounts: false` stops strangers from signing up: only the administrator creates accounts.
+`allowedOrigin` lists every name or IP the web page is opened with; any other one shows "Invalid origin".
 
 ### Certificate for nginx (self-signed; replace with a real one later)
 ```bash
@@ -122,8 +124,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Host $host:$server_port;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
     }
@@ -178,6 +180,25 @@ User:     admin
 Password: (the one you set, or the one the installer printed)
 ```
 The browser warns about the certificate the first time: it is self-signed. Choose **Advanced** -> **Proceed**.
+
+## Add a domain later (Cloudflare Tunnel or DNS)
+MeshCentral opens only under the names it knows; a new one shows **"Invalid origin in HTTP request"**. Add the name:
+```bash
+curl -fsSL https://raw.githubusercontent.com/mhdhaidarah/MeshCentral/main/add-meshcentral-name.sh | sudo bash -s mesh.example.com
+```
+Several at once (a domain and a public IP behind NAT):
+```bash
+curl -fsSL https://raw.githubusercontent.com/mhdhaidarah/MeshCentral/main/add-meshcentral-name.sh | sudo bash -s mesh.example.com 203.0.113.10
+```
+
+**Cloudflare Tunnel:** in the tunnel's Public Hostname, set the service to `https://localhost:443` and turn on **No TLS Verify** (TLS settings), then add the name with the command above.
+
+**Agents behind Cloudflare:** agents check the server's certificate, and behind Cloudflare they see Cloudflare's. In `/opt/meshcentral/meshcentral-data/config.json`, under `"settings"`, set:
+```json
+"cert": "mesh.example.com",
+"ignoreAgentHashCheck": true,
+```
+then `sudo systemctl restart meshcentral` and download the agent installers again from the web page.
 
 ## Firewall ports
 | Port | Used for |

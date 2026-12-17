@@ -14,6 +14,7 @@
 # Run it again on a server where it is already installed: it only prints the login again.
 # Options (environment variables):
 #   MESH_NAME=mesh.example.com   DNS name agents and browsers use (default: this server's IP)
+#   MESH_EXTRA_NAMES=a,b         more names/IPs the web page may be opened by (public IP behind NAT, a domain)
 #   MESH_ADMIN=admin             administrator user name
 set -euo pipefail
 
@@ -49,6 +50,11 @@ for p in 80 443 ${MESH_PORT}; do
 done
 MESH_NAME="${MESH_NAME:-$(server_ip)}"
 [ -n "${MESH_NAME}" ] || die "Could not find this server's IP. Run with MESH_NAME=<ip or dns name>."
+# MeshCentral refuses its web page when it is opened by a name it does not know ("Invalid origin"): allow the
+# server's own names and IPs, plus MESH_EXTRA_NAMES. A domain added later: add-meshcentral-name.sh.
+ORIGINS="$( { echo "${MESH_NAME}"; hostname; hostname -f 2>/dev/null; hostname -I 2>/dev/null | tr ' ' '\n' | grep -v ':';
+              echo "${MESH_EXTRA_NAMES:-}" | tr ',' '\n'; } | sed 's/[[:space:]]//g' | grep -v '^$' | sort -u \
+            | awk 'BEGIN{ORS=""} {printf "%s\"%s\"", (NR>1?", ":""), $0}' )"
 
 export DEBIAN_FRONTEND=noninteractive
 log "Installing packages (PostgreSQL, nginx, Node.js)"
@@ -115,6 +121,7 @@ cat > "${MESH_DIR}/meshcentral-data/config.json" <<JSON
     "": {
       "title": "MeshCentral",
       "newAccounts": false,
+      "allowedOrigin": [${ORIGINS}],
       "certUrl": "https://127.0.0.1:443/"
     }
   }
@@ -154,8 +161,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-Host \$host:\$server_port;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Forwarded-Host \$http_host;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
     }
