@@ -1,10 +1,5 @@
 # Install MeshCentral
 
-MeshCentral (remote management for Windows, Linux and macOS: remote desktop, terminal, files) with **PostgreSQL** and **nginx** on one Ubuntu server.
-MeshCentral project: https://github.com/Ylianst/MeshCentral
-
-**Server:** Ubuntu 22.04 / 24.04 / 26.04 or Debian 12 / 13, 2 CPU cores, 2 GB RAM or more.
-
 ## Option A One Command Install
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mhdhaidarah/MeshCentral/main/install-meshcentral.sh | sudo bash
