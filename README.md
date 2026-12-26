@@ -11,6 +11,8 @@ At the end it prints the web address, the administrator user and its password, a
 sudo cat /root/meshcentral-credentials.txt
 ```
 
+Or run the installer again: it prints the server information and the login. If the saved file was lost, it sets a new administrator password and prints it.
+
 ### Install with a DNS name (recommended when agents connect over the internet)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mhdhaidarah/MeshCentral/main/install-meshcentral.sh | sudo MESH_NAME=mesh.example.com bash

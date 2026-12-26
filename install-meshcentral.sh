@@ -11,7 +11,8 @@
 #   - Creates the administrator account (random password) and turns OFF public sign-up
 #   - Prints the login and saves it to /root/meshcentral-credentials.txt
 #
-# Run it again on a server where it is already installed: it only prints the login again.
+# Run it again on a server where it is already installed: it prints the server information and the login again
+# (if the saved login was lost, it sets a new administrator password and prints that).
 # Options (environment variables):
 #   MESH_NAME=mesh.example.com   DNS name agents and browsers use (default: this server's IP)
 #   MESH_EXTRA_NAMES=a,b         more names/IPs the web page may be opened by (public IP behind NAT, a domain)
@@ -139,9 +140,65 @@ wait_until() { # wait_until "<label>" <seconds> command...: retry every 3s up to
   return 1
 }
 
-if [ -f "${CRED_FILE}" ] && systemctl is-active --quiet meshcentral 2>/dev/null; then
+mesh() { sudo -u "${MESH_USER}" -H bash -c "cd ${MESH_DIR} && node node_modules/meshcentral $*" < /dev/null; }
+mesh_listening() { ss -ltnH "sport = :${MESH_PORT}" | grep -q .; }
+web_up() { [ "$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 https://127.0.0.1/ || true)" = 200 ]; }
+save_login() { # flushed to the disk at once: a server powered off right after the install kept an empty file
+  ( umask 077; cat > "${CRED_FILE}" <<CRED
+MeshCentral ${MESH_VER} - installed $(date -u +'%Y-%m-%d %H:%M UTC')
+Web:        https://${MESH_NAME}
+User:       ${MESH_ADMIN}
+Password:   ${ADMIN_PASS}
+Database:   PostgreSQL ${DB_NAME} / user ${DB_USER} / password ${DB_PASS}
+CRED
+  )
+  chmod 600 "${CRED_FILE}"; sync
+}
+print_login() { # print_login "<first line>"
+  cat <<SUMMARY
+
+======================================================================
+ $1
+
+  Version:        ${MESH_VER}
+  Web:            https://${MESH_NAME}
+  User:           ${MESH_ADMIN}
+  Password:       ${ADMIN_PASS}
+
+  Database:       PostgreSQL "${DB_NAME}" (user ${DB_USER}, password ${DB_PASS})
+  Saved to:       ${CRED_FILE}  (root only)
+  Show it again:  sudo cat ${CRED_FILE}
+
+  Public sign-up is OFF: only the administrator creates accounts.
+  The certificate is self-signed: the browser warns the first time.
+  Add a real one: replace /etc/nginx/ssl/meshcentral*.pem, then
+  sudo systemctl reload nginx && sudo systemctl restart meshcentral
+======================================================================
+SUMMARY
+}
+
+# Already installed: print the server information and the login. The administrator password is changed only when
+# the saved login is missing or empty (MeshCentral keeps only a hash, so the old one cannot be read back).
+if [ -f "${MESH_DIR}/meshcentral-data/config.json" ] && systemctl is-active --quiet meshcentral 2>/dev/null; then
   log "MeshCentral is already installed on this server"
-  cat "${CRED_FILE}"
+  conf() { node -p "JSON.parse(require('fs').readFileSync('${MESH_DIR}/meshcentral-data/config.json','utf8')).settings.$1"; }
+  saved() { sed -nE "s/^$1:[[:space:]]+//p" "${CRED_FILE}" 2>/dev/null | head -1 || true; }
+  MESH_VER="$(node -p "require('${MESH_DIR}/node_modules/meshcentral/package.json').version")"
+  MESH_NAME="$(conf cert)"; DB_PASS="$(conf postgres.password)"
+  ADMIN_PASS="$(saved Password)"
+  if [ -n "${ADMIN_PASS}" ]; then
+    MESH_ADMIN="$(saved User)"
+  else
+    warn "The saved login (${CRED_FILE}) is missing or empty: setting a new password for \"${MESH_ADMIN}\"."
+    ADMIN_PASS="$(rand 16)"
+    systemctl stop meshcentral      # account commands need the server stopped
+    out="$(mesh "--resetaccount ${MESH_ADMIN} --pass '${ADMIN_PASS}'" 2>&1 || true)"
+    systemctl start meshcentral
+    grep -q '^Done' <<<"${out}" || die "Could not set a new password for \"${MESH_ADMIN}\": $(tail -1 <<<"${out}")  Another administrator name? Run again with MESH_ADMIN=<name>."
+    save_login
+    wait_until "Waiting for the web page" 180 web_up || warn "The web page did not answer yet. Check: systemctl status meshcentral nginx"
+  fi
+  print_login "MeshCentral is installed and running."
   exit 0
 fi
 
@@ -280,7 +337,6 @@ systemctl enable --now nginx >/dev/null 2>&1; systemctl reload nginx
 
 log "Creating the administrator account"
 ADMIN_PASS="$(rand 16)"
-mesh() { sudo -u "${MESH_USER}" -H bash -c "cd ${MESH_DIR} && node node_modules/meshcentral $*"; }
 # First start creates the database tables and downloads the agents; account commands need the server stopped.
 cat > /etc/systemd/system/meshcentral.service <<UNIT
 [Unit]
@@ -304,7 +360,6 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl start meshcentral
-mesh_listening() { ss -ltnH "sport = :${MESH_PORT}" | grep -q .; }
 wait_until "First start: creating the tables and downloading the agents" 180 mesh_listening || true
 ss -ltnH "sport = :${MESH_PORT}" | grep -q . || { journalctl -u meshcentral -n 30 --no-pager; die "MeshCentral did not start."; }
 systemctl stop meshcentral
@@ -312,35 +367,8 @@ mesh "--createaccount ${MESH_ADMIN} --pass '${ADMIN_PASS}' --email ${MESH_ADMIN}
 mesh "--adminaccount ${MESH_ADMIN}" | tail -2
 systemctl enable --now meshcentral >/dev/null 2>&1
 
-web_up() { [ "$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 https://127.0.0.1/ || true)" = 200 ]; }
 if wait_until "Waiting for the web page" 180 web_up; then echo "nginx -> MeshCentral: OK"
 else warn "MeshCentral did not answer through nginx yet. Check: systemctl status meshcentral nginx"; fi
 
-umask 077
-cat > "${CRED_FILE}" <<CRED
-MeshCentral ${MESH_VER} - installed $(date -u +'%Y-%m-%d %H:%M UTC')
-Web:        https://${MESH_NAME}
-User:       ${MESH_ADMIN}
-Password:   ${ADMIN_PASS}
-Database:   PostgreSQL ${DB_NAME} / user ${DB_USER} / password ${DB_PASS}
-CRED
-chmod 600 "${CRED_FILE}"
-cat <<SUMMARY
-
-======================================================================
- MeshCentral is installed and running.
-
-  Web:            https://${MESH_NAME}
-  User:           ${MESH_ADMIN}
-  Password:       ${ADMIN_PASS}
-
-  Database:       PostgreSQL "${DB_NAME}" (user ${DB_USER}, password ${DB_PASS})
-  Saved to:       ${CRED_FILE}  (root only)
-  Show it again:  sudo cat ${CRED_FILE}
-
-  Public sign-up is OFF: only the administrator creates accounts.
-  The certificate is self-signed: the browser warns the first time.
-  Add a real one: replace /etc/nginx/ssl/meshcentral*.pem, then
-  sudo systemctl reload nginx && sudo systemctl restart meshcentral
-======================================================================
-SUMMARY
+save_login
+print_login "MeshCentral is installed and running."
